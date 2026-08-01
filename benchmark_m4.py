@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 ================================================================================
 M4 MACBOOK AIR LLM BENCHMARK SUITE
@@ -292,8 +291,7 @@ def benchmark_mlx(model_name, prompt, max_tokens, temperature, duration_minutes=
 
     # Warmup
     print("[Warmup] Running warmup generation...")
-    _ = generate(model, tokenizer, prompt="Hello", max_tokens=DEFAULT_WARMUP_TOKENS, 
-                 temp=temperature, verbose=False)
+    _ = generate(model, tokenizer, prompt="Hello", max_tokens=DEFAULT_WARMUP_TOKENS, verbose=False)
     print("[Warmup] Complete.")
 
     # Benchmark
@@ -309,7 +307,7 @@ def benchmark_mlx(model_name, prompt, max_tokens, temperature, duration_minutes=
             start = time.time()
             try:
                 output = generate(model, tokenizer, prompt=prompt, 
-                                 max_tokens=max_tokens, temp=temperature, verbose=False)
+                                 max_tokens=max_tokens, verbose=False)
                 elapsed = time.time() - start
 
                 # Count tokens
@@ -344,7 +342,7 @@ def benchmark_mlx(model_name, prompt, max_tokens, temperature, duration_minutes=
             start = time.time()
             try:
                 output = generate(model, tokenizer, prompt=prompt,
-                                 max_tokens=max_tokens, temp=temperature, verbose=False)
+                                 max_tokens=max_tokens, verbose=False)
                 elapsed = time.time() - start
 
                 tokens = tokenizer.encode(output)
