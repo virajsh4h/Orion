@@ -34,30 +34,47 @@ python3 benchmark_v2.py --backends orion,mlx --burst-iter 10 --sustained-min 5
 
 ## Results
 
-Measured on M4 MacBook Air 8GB, macOS 26.5.2. Each burst run = 10 iterations; sustained = full-duration thermal soak. All numbers are `mean_tok_s` from the benchmark JSON output.
+Measured on M4 MacBook Air 16GB, macOS 26.5.2. Each burst run = 10 iterations; sustained = 5-minute thermal soak.
 
-### On AC Power
+### Metric Definitions
 
-| Model | Backend | Burst (tok/s) | Sustained (tok/s) | Sustained Thermal |
-|-------|---------|:-------------:|:-----------------:|:-----------------:|
-| gpt2-124m | Orion (ANE) | 110.1 | 110.2 | Moderate |
-| llama-3.2-3b | MLX | 52.6 | 48.9 | **Heavy** |
-| phi-3-mini | MLX | 45.0 | 38.2 | **Heavy** |
+Because Orion and MLX report throughput differently, both quantities are separated below rather than treated as equivalent:
+- **Steady-State Decode (`1000 / mean_p50_ms`)**: Per-token decode throughput once prompt prefill finishes. Orion (`orion bench inference`) reports `Decode p50` directly; for MLX, it is derived from `statistics.mean_p50_ms` recorded in each JSON file.
+- **End-to-End Loop (`mean_tok_s`)**: Full generation loop throughput including prompt prefill (`n_tokens / elapsed`), as reported by MLX. Orion's `orion bench inference` wraps warmup + prefill + decode in one CLI invocation and reports steady-state decode only (`—` for end-to-end).
 
-### On Battery
+> **Note on model sizes & historical logs:** `gpt2-124m` (124M parameters, `fp16` on ANE) and `llama-3.2-3b` / `phi-3-mini` (3B / 3.8B parameters, 4-bit on Metal GPU) differ by ~25× in parameter count and use different precisions, so they are shown in separate tables below without a cross-model speed ratio. The focus is within-backend thermal degradation (Burst → Sustained) and AC-to-Battery scaling. Also, the committed August 2026 Orion JSONs recorded `n_tokens: 19` (prompt length) due to a regex bug fixed in `benchmark_v2.py` (`Generated: N tokens`), so `mean_energy_per_token_j` is omitted here while per-run `mean_energy_j` and latency/thermal metrics remain unaffected.
 
-| Model | Backend | Burst (tok/s) | Sustained (tok/s) | Sustained Thermal |
-|-------|---------|:-------------:|:-----------------:|:-----------------:|
-| gpt2-124m | Orion (ANE) | 75.8 | 75.9 | Nominal |
-| llama-3.2-3b | MLX | 26.2 | 25.3 | Nominal |
-| phi-3-mini | MLX | 22.4 | 21.6 | Nominal |
+### On AC Power — Orion (ANE, GPT-2 124M `fp16`)
+
+| Model | Backend | Burst Decode (tok/s) | Burst E2E (tok/s) | Sustained Decode (tok/s) | Sustained E2E (tok/s) | Sustained Thermal |
+|-------|---------|:--------------------:|:-----------------:|:------------------------:|:---------------------:|:-----------------:|
+| gpt2-124m | Orion (ANE) | 110.1 | — | 110.2 | — | Moderate |
+
+### On AC Power — MLX (Metal GPU, 3B / 3.8B 4-bit)
+
+| Model | Backend | Burst Decode (tok/s) | Burst E2E (tok/s) | Sustained Decode (tok/s) | Sustained E2E (tok/s) | Sustained Thermal |
+|-------|---------|:--------------------:|:-----------------:|:------------------------:|:---------------------:|:-----------------:|
+| llama-3.2-3b | MLX | 53.7 | 52.6 | 51.5 | 48.9 | **Heavy** |
+| phi-3-mini | MLX | 46.1 | 45.0 | 40.2 | 38.2 | **Heavy** |
+
+### On Battery — Orion (ANE, GPT-2 124M `fp16`)
+
+| Model | Backend | Burst Decode (tok/s) | Burst E2E (tok/s) | Sustained Decode (tok/s) | Sustained E2E (tok/s) | Sustained Thermal |
+|-------|---------|:--------------------:|:-----------------:|:------------------------:|:---------------------:|:-----------------:|
+| gpt2-124m | Orion (ANE) | 75.8 | — | 75.9 | — | Nominal |
+
+### On Battery — MLX (Metal GPU, 3B / 3.8B 4-bit)
+
+| Model | Backend | Burst Decode (tok/s) | Burst E2E (tok/s) | Sustained Decode (tok/s) | Sustained E2E (tok/s) | Sustained Thermal |
+|-------|---------|:--------------------:|:-----------------:|:------------------------:|:---------------------:|:-----------------:|
+| llama-3.2-3b | MLX | 27.2 | 26.2 | 27.1 | 25.3 | Nominal |
+| phi-3-mini | MLX | 23.0 | 22.4 | 23.5 | 21.6 | Nominal |
 
 ### Key Findings
 
-- **Orion (ANE) is ~2× faster** than MLX on gpt2-124m (110 vs 52.6 tok/s on AC).
-- **MLX throttles under sustained AC load** — llama-3.2-3b degrades from 52.6→48.9 tok/s and phi-3-mini from 45.0→38.2 tok/s, both reaching Heavy thermal pressure on the fanless M4 Air.
-- **Orion stays thermally stable on battery** (Nominal across all sustained runs), only reaching Moderate on AC sustained — significantly better than MLX's Heavy throttling.
-- **Battery cuts MLX throughput by ~50%** (52.6→26.2 tok/s for llama-3.2-3b), while ANE is more graceful (~31% drop: 110.1→75.8 tok/s).
+- **MLX throttles under sustained AC load** — on fanless M4 Air, `llama-3.2-3b` drops 52.6→48.9 tok/s E2E (53.7→51.5 steady decode) and `phi-3-mini` drops 45.0→38.2 tok/s E2E (46.1→40.2 steady decode), both reaching **Heavy** thermal pressure.
+- **Orion (ANE) stays flat under sustained AC load** — `gpt2-124m` holds 110.1→110.2 tok/s steady decode while reaching only **Moderate** thermal pressure on AC and **Nominal** on battery.
+- **Battery power scaling** — unplugging reduces MLX E2E throughput by ~50% (`llama-3.2-3b`: 52.6→26.2 tok/s E2E; `phi-3-mini`: 45.0→22.4 tok/s E2E) and Orion ANE steady decode by ~31% (`gpt2-124m`: 110.1→75.8 tok/s).
 
 ### Visualizations
 

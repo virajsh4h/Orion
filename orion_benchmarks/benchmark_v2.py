@@ -1,5 +1,5 @@
 """
-M4 MacBook Air 8GB – LLM inference benchmark - Viraj Shah (virajsh4h on GitHub).
+M4 MacBook Air 16GB – LLM inference benchmark - Viraj Shah (virajsh4h on GitHub).
 """
 
 from __future__ import annotations
@@ -88,6 +88,8 @@ class RunRecord:
     tok_s: float
     n_tokens: int
     timestamp: float
+    decode_tok_s: Optional[float] = None
+    e2e_tok_s: Optional[float] = None
     exit_code: Optional[int] = None
     stdout_excerpt: str = ""
     stderr_excerpt: str = ""
@@ -177,53 +179,67 @@ def parse_time_l_memory(stderr: str) -> Optional[float]:
 # Preflight validation
 # --------------------------------------------------------------------
 
-def preflight(orion_bin: str) -> List[str]:
+def preflight(
+    orion_bin: str,
+    backends: Optional[List[str]] = None,
+    use_energy: bool = True,
+) -> List[str]:
+    """Validate only the binaries, weights, and power tools required for the selected run."""
+    selected = set(backends) if backends is not None else {"orion", "mlx", "llama.cpp-mps", "llama.cpp-cpu"}
+    needs_llamacpp = any(b.startswith("llama.cpp") for b in selected)
+    needs_orion = "orion" in selected
+    needs_mlx = "mlx" in selected
+
     errors = []
-    if not which("llama-cli"):
-        errors.append("llama-cli not found. Install: brew install llama.cpp OR build from source")
-    else:
+    if needs_llamacpp:
+        if not which("llama-cli"):
+            errors.append("llama-cli not found. Install: brew install llama.cpp OR build from source")
+        else:
+            try:
+                subprocess.run(["llama-cli", "--help"], capture_output=True, timeout=5)
+            except Exception as e:
+                errors.append(f"llama-cli smoke test failed: {e}")
+
+        for model_name, paths in MODELS.items():
+            if paths.get("gguf") and not os.path.exists(paths["gguf"]):
+                errors.append(f"GGUF missing: {paths['gguf']} (model: {model_name})")
+
+    if needs_orion:
+        orion_path = os.path.abspath(orion_bin)
+        if not os.path.exists(orion_path):
+            errors.append(f"Orion binary not found at {orion_path}. Run 'make' in Orion repo.")
+        else:
+            orion_dir = os.path.dirname(orion_path)
+            gpt2_blobs = os.path.join(orion_dir, "model", "blobs", "gpt2_124m")
+            if not os.path.exists(gpt2_blobs):
+                errors.append(f"Orion GPT-2 weights not found at {gpt2_blobs}. Run: python model/convert/hf_to_blobs_gpt2.py")
+            tokenizer_json = os.path.join(orion_dir, "model", "tokenizer", "data", "vocab.json")
+            if not os.path.exists(tokenizer_json):
+                errors.append(f"Orion tokenizer not found at {tokenizer_json}.")
+
+    if needs_mlx:
         try:
-            subprocess.run(["llama-cli", "--help"], capture_output=True, timeout=5)
-        except Exception as e:
-            errors.append(f"llama-cli smoke test failed: {e}")
+            import mlx_lm
+            from mlx_lm.sample_utils import make_sampler
+            _ = make_sampler(temp=0.7)
+        except ImportError as e:
+            errors.append(f"mlx-lm not installed or API mismatch: {e}. Run: pip install mlx-lm")
 
-    orion_path = os.path.abspath(orion_bin)
-    if not os.path.exists(orion_path):
-        errors.append(f"Orion binary not found at {orion_path}. Run 'make' in Orion repo.")
-    else:
-        orion_dir = os.path.dirname(orion_path)
-        gpt2_blobs = os.path.join(orion_dir, "model", "blobs", "gpt2_124m")
-        if not os.path.exists(gpt2_blobs):
-            errors.append(f"Orion GPT-2 weights not found at {gpt2_blobs}. Run: python model/convert/hf_to_blobs_gpt2.py")
-        tokenizer_json = os.path.join(orion_dir, "model", "tokenizer", "data", "vocab.json")
-        if not os.path.exists(tokenizer_json):
-            errors.append(f"Orion tokenizer not found at {tokenizer_json}.")
-
-    try:
-        import mlx_lm
-        from mlx_lm.sample_utils import make_sampler
-        _ = make_sampler(temp=0.7)
-    except ImportError as e:
-        errors.append(f"mlx-lm not installed or API mismatch: {e}. Run: pip install mlx-lm")
-
-    for model_name, paths in MODELS.items():
-        if paths.get("gguf") and not os.path.exists(paths["gguf"]):
-            errors.append(f"GGUF missing: {paths['gguf']} (model: {model_name})")
-
-    if not which("powermetrics"):
-        errors.append("powermetrics not found (should be built into macOS)")
-    else:
-        try:
-            test = subprocess.run(
-                ["sudo", "-n", "powermetrics", "--show-all", "-n", "1", "-i", "1000"],
-                capture_output=True, text=True, timeout=10
-            )
-            if test.returncode != 0:
-                errors.append(f"powermetrics test failed: {(test.stderr or '')[:200]}")
-            elif "CPU Power" not in test.stdout:
-                errors.append("powermetrics output missing CPU Power")
-        except Exception as e:
-            errors.append(f"powermetrics test failed: {e}")
+    if use_energy:
+        if not which("powermetrics"):
+            errors.append("powermetrics not found (should be built into macOS)")
+        else:
+            try:
+                test = subprocess.run(
+                    ["sudo", "-n", "powermetrics", "--show-all", "-n", "1", "-i", "1000"],
+                    capture_output=True, text=True, timeout=10
+                )
+                if test.returncode != 0:
+                    errors.append(f"powermetrics test failed: {(test.stderr or '')[:200]}")
+                elif "CPU Power" not in test.stdout:
+                    errors.append("powermetrics output missing CPU Power")
+            except Exception as e:
+                errors.append(f"powermetrics test failed: {e}")
 
     return errors
 
@@ -455,10 +471,12 @@ def run_llamacpp(model_path: str, prompt: str, max_tokens: int, temperature: flo
         else: n_tokens = len(proc.stdout.split())
 
         if tok_s is None and elapsed > 0: tok_s = n_tokens / elapsed
+        e2e_tok_s = n_tokens / elapsed if elapsed > 0 else 0.0
 
         records.append(RunRecord(
             run=run, elapsed_sec=elapsed, tok_s=tok_s or 0.0, n_tokens=n_tokens,
-            timestamp=start, exit_code=0, stdout_excerpt=proc.stdout[:400], 
+            timestamp=start, decode_tok_s=tok_s, e2e_tok_s=e2e_tok_s,
+            exit_code=0, stdout_excerpt=proc.stdout[:400],
             stderr_excerpt=proc.stderr[:400], rss_mb=rss_mb
         ))
     return records
@@ -538,13 +556,16 @@ def run_mlx(model_repo: str, prompt: str, max_tokens: int, temperature: float,
         else:
             p50 = p90 = p99 = None
 
-        tok_s = n_tokens / elapsed if elapsed > 0 else 0.0
+        e2e_tok_s = n_tokens / elapsed if elapsed > 0 else 0.0
+        decode_tok_s = 1000.0 / p50 if p50 and p50 > 0 else None
+        tok_s = e2e_tok_s
         peak_bytes = get_peak()
         rss_mb = peak_bytes / (1024 * 1024) if peak_bytes else None
         
         records.append(RunRecord(
             run=run, elapsed_sec=elapsed, tok_s=tok_s, n_tokens=n_tokens,
-            timestamp=start, p50_latency_ms=p50, p90_latency_ms=p90, 
+            timestamp=start, decode_tok_s=decode_tok_s, e2e_tok_s=e2e_tok_s,
+            p50_latency_ms=p50, p90_latency_ms=p90,
             p99_latency_ms=p99, rss_mb=rss_mb
         ))
 
@@ -555,6 +576,38 @@ def run_mlx(model_repo: str, prompt: str, max_tokens: int, temperature: float,
     gc.collect()
     reset_peak()
     return records
+
+
+def parse_orion_output(combined: str) -> Dict[str, Any]:
+    """Parse Orion `bench inference` output for decode latencies and generated token count."""
+    p50 = p90 = decode_tok_s = n_tokens = None
+    notes: List[str] = []
+
+    m = re.search(r"Decode p50:\s*([0-9.]+)\s*ms", combined)
+    if m:
+        p50 = float(m.group(1))
+        decode_tok_s = 1000.0 / p50 if p50 > 0 else 0.0
+    else:
+        notes.append("Parse error: missing 'Decode p50' in Orion output")
+
+    m = re.search(r"Decode p90:\s*([0-9.]+)\s*ms", combined)
+    if m:
+        p90 = float(m.group(1))
+
+    m = re.search(r"Generated:\s*(\d+)\s+tokens?", combined)
+    if m:
+        n_tokens = int(m.group(1))
+    else:
+        n_tokens = 0
+        notes.append("Parse error: missing 'Generated: N tokens' in Orion output")
+
+    return {
+        "decode_tok_s": decode_tok_s,
+        "p50_latency_ms": p50,
+        "p90_latency_ms": p90,
+        "n_tokens": n_tokens,
+        "notes": notes,
+    }
 
 
 def run_orion(model_key: str, prompt: str, max_tokens: int, temperature: float,
@@ -617,22 +670,20 @@ def run_orion(model_key: str, prompt: str, max_tokens: int, temperature: float,
             if run >= 3 and all(r.exit_code != 0 for r in records[-3:]): break
             continue
 
-        tok_s = p50 = p90 = n_tokens = None
-        m = re.search(r"Decode p50:\s*([0-9.]+)\s*ms", combined)
-        if m:
-            p50 = float(m.group(1))
-            tok_s = 1000.0 / p50 if p50 > 0 else 0.0
-        m = re.search(r"Decode p90:\s*([0-9.]+)\s*ms", combined)
-        if m: p90 = float(m.group(1))
-        m = re.search(r"Prefill:\s*[\d.]+\s*ms\s*\((\d+)\s*tokens?\)", combined)
-        if m: n_tokens = int(m.group(1))
-        if n_tokens is None: n_tokens = max_tokens
+        parsed = parse_orion_output(combined)
+        decode_tok_s = parsed["decode_tok_s"]
+        if parsed["notes"]:
+            log(f"    [Orion] WARNING: {'; '.join(parsed['notes'])}")
 
         records.append(RunRecord(
-            run=run, elapsed_sec=elapsed, tok_s=tok_s or 0.0, n_tokens=n_tokens,
-            timestamp=start, exit_code=0, stdout_excerpt=proc.stdout[:400], 
-            stderr_excerpt=proc.stderr[:400], p50_latency_ms=p50, p90_latency_ms=p90,
-            rss_mb=rss_mb
+            run=run, elapsed_sec=elapsed, tok_s=decode_tok_s or 0.0,
+            n_tokens=parsed["n_tokens"], timestamp=start,
+            decode_tok_s=decode_tok_s, e2e_tok_s=None,
+            exit_code=0, stdout_excerpt=proc.stdout[:400],
+            stderr_excerpt=proc.stderr[:400],
+            p50_latency_ms=parsed["p50_latency_ms"],
+            p90_latency_ms=parsed["p90_latency_ms"],
+            rss_mb=rss_mb, notes=parsed["notes"]
         ))
     return records
 
@@ -640,6 +691,8 @@ def run_orion(model_key: str, prompt: str, max_tokens: int, temperature: float,
 def compute_statistics(records: List[RunRecord]) -> Dict[str, Any]:
     if not records: return {}
     tok_s = [r.tok_s for r in records]
+    decode_tok_s = [r.decode_tok_s for r in records if r.decode_tok_s is not None]
+    e2e_tok_s = [r.e2e_tok_s for r in records if r.e2e_tok_s is not None]
     energy = [r.energy_j for r in records if r.energy_j is not None]
     p50s = [r.p50_latency_ms for r in records if r.p50_latency_ms is not None]
     p90s = [r.p90_latency_ms for r in records if r.p90_latency_ms is not None]
@@ -654,6 +707,8 @@ def compute_statistics(records: List[RunRecord]) -> Dict[str, Any]:
         "max_tok_s": max(tok_s),
         "stdev_tok_s": statistics.stdev(tok_s) if len(tok_s) > 1 else 0.0,
     }
+    if decode_tok_s: stats["mean_decode_tok_s"] = statistics.fmean(decode_tok_s)
+    if e2e_tok_s: stats["mean_e2e_tok_s"] = statistics.fmean(e2e_tok_s)
     if p50s: stats["mean_p50_ms"] = statistics.fmean(p50s)
     if p90s: stats["mean_p90_ms"] = statistics.fmean(p90s)
     if p99s: stats["mean_p99_ms"] = statistics.fmean(p99s)
@@ -696,6 +751,7 @@ def run_experiment(backend: str, model_key: str, prompt: str, max_tokens: int,
     if monitor: monitor.start()
 
     original_handler = signal.getsignal(signal.SIGINT)
+    interrupted = False
 
     try:
         install_sigint_handler()
@@ -718,6 +774,7 @@ def run_experiment(backend: str, model_key: str, prompt: str, max_tokens: int,
             raise ValueError(f"Unknown backend: {backend}")
 
     except BenchmarkInterrupted:
+        interrupted = True
         log("Interrupted during experiment — saving partial results...")
     finally:
         signal.signal(signal.SIGINT, original_handler)
@@ -726,6 +783,7 @@ def run_experiment(backend: str, model_key: str, prompt: str, max_tokens: int,
     if monitor: attach_energy(records, monitor)
 
     return {
+        "interrupted": interrupted,
         "statistics": compute_statistics(records),
         "energy_monitor": monitor.summary() if monitor else {},
         "runs": [asdict(r) for r in records],
@@ -751,9 +809,11 @@ def main():
                         help="Run battery phase on AC (or vice-versa) and tag with actual source")
     args = parser.parse_args()
 
+    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+
     if not args.skip_preflight:
         log("Running preflight checks...")
-        errors = preflight(args.orion_bin)
+        errors = preflight(args.orion_bin, backends=backends, use_energy=not args.no_energy)
         if errors:
             log("❌ PREFLIGHT FAILED. Fix these before running:")
             for e in errors: log(f"   - {e}")
@@ -779,14 +839,15 @@ def main():
         "memory_pressure": get_memory_pressure(),
         "mlx_version": None,
         "llamacpp_path": which("llama-cli"),
-        "orion_path": os.path.abspath(args.orion_bin),
+        "orion_path": os.path.basename(args.orion_bin),
     }
-    try:
-        import mlx_lm
-        env_info["mlx_version"] = mlx_lm.__version__
-    except: pass
+    if "mlx" in backends:
+        try:
+            import mlx_lm
+            env_info["mlx_version"] = mlx_lm.__version__
+        except Exception:
+            pass
 
-    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
     power_phases = ["AC", "Battery"]
     
     modes = ["burst"]
@@ -794,8 +855,11 @@ def main():
         modes.append("sustained")
         
     models = list(MODELS.keys())
+    interrupted_suite = False
 
     for power in power_phases:
+        if interrupted_suite:
+            break
         current_power = get_power_source()
         if current_power != power:
             log(f"⚠️  Expected {power} but detected {current_power}.")
@@ -815,7 +879,11 @@ def main():
                 time.sleep(5)
 
         for mode in modes:
+            if interrupted_suite:
+                break
             for model in models:
+                if interrupted_suite:
+                    break
                 for backend in backends:
                     if backend.startswith("llama.cpp") and not MODELS[model].get("gguf"): continue
                     if backend == "mlx" and not MODELS[model].get("mlx"): continue
@@ -841,6 +909,24 @@ def main():
                         )
 
                         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        if result.get("interrupted"):
+                            fname = f"{exp_key}_partial_{ts}.json"
+                            out_file = out_root / fname
+                            out_file.write_text(json.dumps({
+                                "config": {
+                                    "model": model, "backend": backend, "mode": mode,
+                                    "power_source": current_power,
+                                    "timestamp": datetime.now().isoformat(),
+                                },
+                                "environment": env_info,
+                                **result
+                            }, indent=2))
+                            progress[exp_key] = "interrupted"
+                            progress_file.write_text(json.dumps(progress, indent=2))
+                            log(f"⏸  Experiment interrupted — saved partial results to {out_file} and stopping suite.")
+                            interrupted_suite = True
+                            break
+
                         fname = f"{exp_key}_{ts}.json"
                         out_file = out_root / fname
                         out_file.write_text(json.dumps({
